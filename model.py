@@ -185,3 +185,4 @@ def prepare_phase2(model: Model) -> None:
 
 def _count_trainable(model: Model) -> int:
     return int(sum(tf.size(w).numpy() for w in model.trainable_weights))
+Commit at 2025-12-17T02:56:34.668741
