@@ -1,0 +1,187 @@
+"""
+model.py
+--------
+Builds the EfficientNetB0-based classification model with:
+  * EfficientNetB0 (ImageNet weights) as backbone
+  * Custom GlobalAveragePooling → Dense → Dropout → softmax head
+  * Two-phase training helpers:
+      - freeze_backbone()   → Phase 1 (train head only)
+      - unfreeze_backbone() → Phase 2 (fine-tune top layers)
+"""
+
+import tensorflow as tf
+import keras
+from keras import layers, Model, regularizers, optimizers
+from keras.applications import EfficientNetB0
+import config
+
+
+# -------------------------------------------------------------
+# Augmentation layer
+# -------------------------------------------------------------
+
+def get_augmentation_layer() -> layers.Layer:
+    """
+    Returns a Keras Sequential model (used as a single layer) containing 
+    standard augmentations. It operates on the GPU/CPU after the Input layer.
+    """
+    return keras.Sequential(
+        [
+            layers.RandomFlip("horizontal", seed=config.SEED),
+            layers.RandomRotation(config.ROTATION_FACTOR, seed=config.SEED),
+            layers.RandomZoom(config.ZOOM_FACTOR, seed=config.SEED),
+            layers.RandomTranslation(
+                height_factor=config.TRANSLATION_FACTOR,
+                width_factor=config.TRANSLATION_FACTOR,
+                seed=config.SEED,
+            ),
+            layers.RandomContrast(config.CONTRAST_FACTOR, seed=config.SEED),
+        ],
+        name="augmentation",
+    )
+
+
+# -------------------------------------------------------------
+# Model builder
+# -------------------------------------------------------------
+
+def build_model(num_classes: int = config.NUM_CLASSES) -> Model:
+    """
+    Construct the full classification model.
+
+    Architecture
+    ------------
+    Input (224×224×3)
+      ↓
+    Augmentation
+      ↓
+    EfficientNetB0 (ImageNet, frozen initially)
+      ↓
+    GlobalAveragePooling2D
+      ↓
+    BatchNormalization
+      ↓
+    Dense(256, relu, L2)
+      ↓
+    Dropout(DROPOUT_RATE)
+      ↓
+    Dense(128, relu, L2)
+      ↓
+    Dropout(DROPOUT_RATE * 0.5)
+      ↓
+    Dense(num_classes, softmax)
+
+    Returns
+    -------
+    Compiled Keras Model ready for Phase-1 training.
+    """
+    l2 = regularizers.l2(config.L2_FACTOR)
+
+    # -- Input & augmentation -----------------------------------
+    inputs = layers.Input(shape=config.IMG_SHAPE, name="input_image")
+    
+    # Keras 3 recommends putting augmentation as the first layer inside the model
+    # for best cross-backend (TensorFlow/PyTorch/JAX) compatibility.
+    x = get_augmentation_layer()(inputs)
+
+    # EfficientNetB0's own rescaling/normalisation is built-in
+    backbone = EfficientNetB0(
+        include_top=False,
+        weights="imagenet",
+        input_tensor=x,
+    )
+    backbone.trainable = False   # Freeze for Phase 1
+
+    # -- Classification head ------------------------------------
+    x = backbone.output
+    x = layers.GlobalAveragePooling2D(name="gap")(x)
+    x = layers.BatchNormalization(name="bn_head")(x)
+
+    x = layers.Dense(256, activation="relu", kernel_regularizer=l2, name="dense_1")(x)
+    x = layers.Dropout(config.DROPOUT_RATE, name="dropout_1")(x)
+
+    x = layers.Dense(128, activation="relu", kernel_regularizer=l2, name="dense_2")(x)
+    x = layers.Dropout(config.DROPOUT_RATE * 0.5, name="dropout_2")(x)
+
+    outputs = layers.Dense(num_classes, activation="softmax", dtype="float32", name="predictions")(x)
+
+    model = Model(inputs=inputs, outputs=outputs, name="LungDiseaseClassifier")
+    return model
+
+
+# -------------------------------------------------------------
+# Phase-control helpers
+# -------------------------------------------------------------
+
+def freeze_backbone(model: Model) -> None:
+    """Freeze the EfficientNetB0 backbone (Phase 1 setup)."""
+    backbone = model.get_layer("efficientnetb0")
+    backbone.trainable = False
+    print(f"  Backbone frozen → trainable params: {_count_trainable(model):,}")
+
+
+def unfreeze_backbone(model: Model) -> None:
+    """
+    Unfreeze backbone layers from config.FINE_TUNE_AT onwards (Phase 2 setup).
+    Earlier layers keep their ImageNet weights frozen to preserve low-level features.
+    """
+    backbone = model.get_layer("efficientnetb0")
+    backbone.trainable = True
+
+    # Re-freeze all layers before the fine-tune cut-off
+    for layer in backbone.layers[: config.FINE_TUNE_AT]:
+        layer.trainable = False
+
+    print(
+        f"  Backbone partially unfrozen (from layer {config.FINE_TUNE_AT}) "
+        f"→ trainable params: {_count_trainable(model):,}"
+    )
+
+
+# -------------------------------------------------------------
+# Compilation helpers
+# -------------------------------------------------------------
+
+def compile_model(model: Model, learning_rate: float) -> None:
+    """
+    Compile *model* in-place with Adam, label-smoothed CategoricalCrossentropy,
+    and standard metrics.
+    """
+    model.compile(
+        optimizer=tf.keras.optimizers.Adam(learning_rate=learning_rate),
+        loss=tf.keras.losses.CategoricalCrossentropy(
+            label_smoothing=config.LABEL_SMOOTHING
+        ),
+        metrics=[
+            tf.keras.metrics.CategoricalAccuracy(name="accuracy"),
+            tf.keras.metrics.AUC(multi_label=False, name="auc"),
+            tf.keras.metrics.TopKCategoricalAccuracy(k=3, name="top3_accuracy"),
+        ],
+    )
+
+
+def get_phase1_model() -> Model:
+    """Build + compile model for Phase-1 training (frozen backbone)."""
+    model = build_model()
+    compile_model(model, learning_rate=config.PHASE1_LR)
+    print("\n[Model] Phase-1 model built & compiled.")
+    model.summary(line_length=100)
+    return model
+
+
+def prepare_phase2(model: Model) -> None:
+    """
+    Transition an existing model from Phase 1 → Phase 2 in-place:
+    partially unfreeze backbone and recompile with a lower learning rate.
+    """
+    unfreeze_backbone(model)
+    compile_model(model, learning_rate=config.PHASE2_LR)
+    print("\n[Model] Phase-2 recompilation done (fine-tune mode).")
+
+
+# -------------------------------------------------------------
+# Utility
+# -------------------------------------------------------------
+
+def _count_trainable(model: Model) -> int:
+    return int(sum(tf.size(w).numpy() for w in model.trainable_weights))
